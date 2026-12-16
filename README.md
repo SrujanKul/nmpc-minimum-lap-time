@@ -39,7 +39,7 @@ With a 2 s horizon the car could not see the next corner's exit and drove a 105.
 | Change | Why |
 |---|---|
 | 4 s horizon with uneven steps: 10 × 0.1 s, then 15 × 0.2 s | Covers the longest braking zone with 25 steps instead of 40. Track and slip limits are also checked halfway through each 0.2 s step, so a step cannot jump over a short chicane. |
-| Speed limit `v_safe(s)` at the last step only | Guarantees the car can still brake for what comes next. Applied at every step, it pulled the car to the inside before corners, because the limit is computed on the centre line. |
+| Speed limit `v_safe(s)` at the last step only | Ends every plan at a speed the car should be able to brake from, with 30 % of the braking grip held back. Applied at every step, it pulled the car to the inside before corners, because the limit is computed on the centre line. |
 | Terminal reward `D_tail(s, v)` | The distance the car could cover in the next 2 s without exceeding `v_safe`. It rewards exit speed on a straight and goes flat in a braking zone. A plain reward on final speed made the car brake to a stop before Turn 1, because the limit falls with every metre closer to the corner. |
 
 I changed these together, so the 14 s gain is not split between them.

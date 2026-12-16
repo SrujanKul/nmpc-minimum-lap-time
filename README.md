@@ -1,109 +1,102 @@
-# Minimum-lap-time NMPC, Monza
+# Minimum-lap-time NMPC
 
-Most lap-time controllers follow a racing line that was planned offline. This one has no reference line or
-reference speed. Every 0.1 s a nonlinear MPC plans 4 s ahead and picks the steering and drive/brake force that
-cover the most track within the grip, engine and track limits. The racing line comes out of that.
+## Problem
 
-I wrote the controller: the prediction model in track coordinates, the cost and constraints, the terminal
-ingredients, the CasADi/IPOPT implementation and its connection to the Simulink plant.
-Shaleen Jayraj built the plant model.
+Minimum-lap-time control is usually split in two: an offline optimisation computes a racing line and speed profile, and
+a tracking controller follows them. Because the line is fixed before the car drives, it cannot adapt to the actual state
+of the car.
 
-**Result, in simulation: one 91.2 s lap of Monza from a 60 m/s start, always on track.** It does not run in real
-time: a solve takes 1.3 s (median) against a 0.1 s control period, so Simulink waits for it.
+This project removes the reference. A nonlinear model predictive controller (NMPC) receives the track geometry and the vehicle
+model, and computes steering and longitudinal force directly by maximising progress along the track, subject to
+tyre, powertrain and track limits. The difficulty is the horizon: it has to be long enough to see
+a braking zone and the corner after it, while the optimisation problem stays small enough to solve at every step.
+The controller is developed in simulation for a 2012–13 Formula 1 car on the Monza circuit.
 
-![Racing line coloured by speed, with the Rettifilo chicane enlarged](images/racing_line.png)
+## Vehicle model
 
-At Rettifilo the car brakes from 284 to 68 km/h, clips the right-hand apex, then the left-hand one, and runs out to
-the edge. Nothing in the cost asks for this: there is no term on lateral position.
+The prediction model is a single-track model in curvilinear (Frenet) coordinates. The state is
+$x = [s, e_y, e_\psi, v_x, v_y, r]^T$ and the input is $u = [\delta, F_x]^T$. The position along the track evolves as
 
-![Chase-camera replay of Rettifilo at about twice real time](images/rettifilo_replay.gif)
+```math
+\dot s = \frac{v_x\cos e_\psi - v_y\sin e_\psi}{1 - \kappa(s)\,e_y}, \qquad
+\dot e_y = v_x\sin e_\psi + v_y\cos e_\psi, \qquad
+\dot e_\psi = r - \kappa(s)\,\dot s
+```
 
-## Where it works and where it struggles
+where $\kappa(s)$ is the centre-line curvature. Lateral tyre forces follow the Pacejka magic formula and are reduced by
+the friction circle when the axle is also driving or braking. The vertical loads include static weight, downforce
+and longitudinal load transfer. Switching terms such as the drive/brake split are replaced by smooth functions so
+that the solver has continuous derivatives.
 
-![Speed, lateral offset against the track edges, and solve time over the lap](images/lap_traces.png)
+## Controller
 
-- The closest the car gets to an edge is 0.28 m. The controller keeps a 0.5 m margin, but as a soft limit.
-- 15 of the 912 solves hit the iteration limit, mostly in braking zones. Each took about 40 s. The controller then
-  applies the next step of its previous plan.
-- Before Rettifilo the car drifts from the left edge to the middle and back. The track is straight there, so lateral
-  position costs no progress and many lines are equally good. I tried a heading penalty to hold it wide; it was
-  slower and less robust, so it is off by default (`P.q_epsi`).
+At each 0.1 s update the controller solves
 
-Both figures come from [`results/plot_lap.py`](results/plot_lap.py), which reads the logged Simulink lap in
-[`results/lap_log.csv`](results/lap_log.csv) and prints the numbers quoted here.
+```math
+\min_{U,\,\varepsilon}\; -(s_N - s_0) - D(s_N, v_N) + \sum_{k} \left( q_\delta\,\Delta\delta_k^2 + q_F\,\Delta F_{x,k}^2 \right) + q_\varepsilon\,\varepsilon + 10\,q_\varepsilon\,\varepsilon^2
+```
 
-## How a 4 s horizon handles a 91 s lap
+subject to the vehicle model, track edges (softened by $\varepsilon$), slip angle limits at 90 % of the tyre peak, axle
+grip, engine force and steering lock.
 
-With a 2 s horizon the car could not see the next corner's exit and drove a 105.5 s lap. Three changes fixed that:
+The horizon is 4 s with a non-uniform grid, 10 steps of 0.1 s followed by 15 steps of 0.2 s. This covers the longest
+braking zone with 25 steps. On the 0.2 s steps the track and slip limits are also enforced at mid-step, since the car
+would otherwise be able to skip across a chicane between two grid points.
 
-| Change | Why |
+Two terminal terms account for the track beyond the horizon:
+
+- A speed limit $v_{safe}(s)$ at the last step. It is obtained from the cornering speed at each point of the centre line and
+  a backward pass with 70 % of the braking grip. It is applied only at the last step, because enforcing
+  it along the whole horizon pulls the car towards the centre line.
+- A terminal reward $D(s, v)$, the distance the car can cover in the 2 s after the horizon without exceeding
+  $v_{safe}$. It values exit speed on a straight but not ahead of a braking zone.
+
+## Implementation
+
+The problem is transcribed with multiple shooting in CasADi and solved with IPOPT. The model is integrated with 4 ms Euler
+steps inside each interval; 10 ms was unstable at low speed. Each solve is warm-started with the previous solution
+shifted by one step. If IPOPT does not converge, the shifted plan is applied instead.
+
+| File | Purpose |
 |---|---|
-| 4 s horizon with uneven steps: 10 × 0.1 s, then 15 × 0.2 s | Covers the longest braking zone with 25 steps instead of 40. Track and slip limits are also checked halfway through each 0.2 s step, so a step cannot jump over a short chicane. |
-| Speed limit `v_safe(s)` at the last step only | Ends every plan at a speed the car should be able to brake from, with 30 % of the braking grip held back. Applied at every step, it pulled the car to the inside before corners, because the limit is computed on the centre line. |
-| Terminal reward `D_tail(s, v)` | The distance the car could cover in the next 2 s without exceeding `v_safe`. It rewards exit speed on a straight and goes flat in a braking zone. A plain reward on final speed made the car brake to a stop before Turn 1, because the limit falls with every metre closer to the corner. |
+| `nmpc_casadi.m` | Controller: prediction model, cost, constraints, terminal terms and solver call |
+| `AOCPModel.slx` | Simulink plant and the block that calls the controller |
+| `params_vehicle.m`, `params_powertrain.m`, `params_tire.m` | Vehicle, engine and tyre parameters |
+| `track_setup.m` | Resamples the centre line to 1 m and computes heading and curvature |
+| `run_lap.m`, `plot_results.m` | Runs one lap and plots the logged signals |
+| `test_nmpc_casadi.m` | 6 s closed-loop check without Simulink |
 
-I changed these together, so the 14 s gain is not split between them.
+## Running the code
 
-The rest of the formulation, in [`nmpc_casadi.m`](nmpc_casadi.m):
-
-- **Model:** 6-state bicycle in track coordinates (`s, ey, epsi, vx, vy, r`), Pacejka tyres, friction circle, downforce
-  and longitudinal load transfer. 4 ms Euler steps; 10 ms went unstable below about 8 m/s.
-- **Cost:** minus progress, minus `D_tail`, plus small penalties on input changes and on track-limit slack.
-- **Constraints:** track edges (soft), slip angles below 90 % of the tyre peak, engine force, axle grip, steering lock.
-- **Solver:** multiple shooting with IPOPT, warm-started from the previous plan.
-
-## Run it
-
-Needs MATLAB and Simulink (the model was saved in R2025b) and [CasADi](https://web.casadi.org/get/) 3.x for MATLAB,
-unzipped and added to the path. No other toolboxes.
-
-```
-git clone https://github.com/SrujanKul/nmpc-minimum-lap-time.git
-```
-
-**Quick check, no Simulink.** In MATLAB, from the repo folder:
+Requires MATLAB and Simulink (R2025b) and [CasADi](https://web.casadi.org/get/) 3.x on the MATLAB path.
 
 ```matlab
-addpath('/path/to/casadi')
-addpath('data'); params_vehicle; params_powertrain; params_tire; load('track_monza.mat');
-test_nmpc_casadi
+test_nmpc_casadi    % short check, a few minutes
+run_lap             % full lap, about 30 minutes
 ```
 
-This compares the smoothed prediction model with the unsmoothed one at five states, solves once, then drives 6 s in
-closed loop from 60 m/s. Expect every solve to converge and the car to reach about 77 m/s.
+## Results
 
-**Full lap.** This takes about half an hour:
-
-```matlab
-addpath('/path/to/casadi')
-run_lap
-```
-
-Expected output: lap time 91.2 s, speed 68 to 285 km/h, closest to an edge 0.28 m, 897 of 912 solves converged.
-The number of converged solves can change slightly with the CasADi version. `animate_lap(out)` then renders the replay.
-
-| File | What it is |
+| One lap of Monza, simulation | |
 |---|---|
-| `run_lap.m` | Entry point: runs the model, prints the lap summary, plots |
-| `nmpc_casadi.m` | The controller. Tuning and horizon options are at the top |
-| `AOCPModel.slx` | Simulink plant plus the block that calls the controller. Two older solver attempts (fmincon, quadprog) are still in it, commented out |
-| `params_*.m` | Vehicle, powertrain and tyre parameters |
-| `track_setup.m`, `data/` | Monza centre line and widths, and the script that resamples them to 1 m |
+| Lap time, from a 60 m/s start | 91.2 s |
+| Speed range | 68–285 km/h |
+| Minimum distance to the track edge | 0.28 m |
+| Converged solves | 897 of 912 |
+| Median solve time | 1.34 s |
 
-## Limits of this result
+<img src="results/racing_line.png" width="330" alt="Monza racing line coloured by speed">
 
-- The controller and the plant use the same equations, and the controller sees the exact state. Model error, noise and
-  state estimation are untested.
-- 3-DOF single-track car on a flat track with constant friction. No lateral load transfer, suspension or wheel dynamics.
-- One lap of one track, started at 60 m/s on the centre line rather than from a flying lap.
-- In a separate study Shaleen computed an offline minimum-time lap of 89.6 s with the TUM optimizer. Its car model is
-  close to this one but not the same, so the 1.6 s gap is a guide, not a distance from the optimum. That code is not in
-  this repo; the [project report](https://srujankul.github.io/assets/docs/nmpc-minimum-lap-time-report.pdf) has the comparison.
+An earlier version with a uniform 2 s horizon completed the lap in 105.5 s.
+
+The controller does not run in real time: the median solve takes 1.34 s against a 0.1 s update. The plant
+uses the same equations as the prediction model and the states are assumed to be known exactly, so robustness to model error and
+measurement noise has not been evaluated.
 
 ## Credits
 
-Applied Optimal Control course project, Clemson University, Fall 2026, with Shaleen Jayraj (plant model, parameter sets,
-open-loop plant tests, offline benchmark). The report lists both authors' contributions and the tools used.
+Course project in Applied Optimal Control, Clemson University, Fall 2026, by Srujan Kulkarni (controller) and Shaleen Jayraj
+(plant model). [Project report](https://srujankul.github.io/assets/docs/nmpc-minimum-lap-time-report.pdf).
 
-Track data: [TUM racetrack-database](https://github.com/TUMFTM/racetrack-database) (LGPL-3.0). Chassis data: Perantoni and
-Limebeer (2014). Tyre data: Christ et al. (2021). Engine: Chevrolet LT4 torque curve.
+Track data from the [TUM racetrack database](https://github.com/TUMFTM/racetrack-database) (LGPL-3.0). Vehicle parameters from
+Perantoni and Limebeer (2014), tyre parameters from Christ et al. (2021), engine data from the Chevrolet LT4.

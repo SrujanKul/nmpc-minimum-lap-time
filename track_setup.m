@@ -1,20 +1,16 @@
-%% track_setup.m - raw centre line -> track data
-% only needed to rebuild data/track_monza.mat; needs the data folder on the path
-% the half width is the mean of the left and right width, so both edges sit at the same offset
-file  = 'Track_Master.xlsx';
-sheet = 'Monza';
-ds    = 1;                                  % [m] point spacing
-
-raw = readmatrix(file, 'Sheet', sheet, 'Range', 'D3');
-x = [raw(:,1); raw(1,1)];                   % close the loop
+% makes track_monza.mat from the TUM centre line (x, y, right width, left width)
+addpath('data');
+ds  = 1;
+raw = readmatrix('Track_Master.xlsx', 'Sheet', 'Monza', 'Range', 'D3');
+x = [raw(:,1); raw(1,1)];
 y = [raw(:,2); raw(1,2)];
-w = (raw(:,3) + raw(:,4))/2;  w = [w; w(1)];  % same width both sides
+w = (raw(:,3) + raw(:,4))/2;        % mean width, same on both sides
+w = [w; w(1)];
 
-% distance along the track
 s_raw   = [0; cumsum(hypot(diff(x), diff(y)))];
 L_track = s_raw(end);
 
-% resample every ds metres
+% resample
 N     = round(L_track/ds);
 h     = L_track/N;
 s_ref = (0:N-1)'*h;

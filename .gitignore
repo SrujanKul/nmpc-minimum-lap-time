@@ -8,8 +8,5 @@ slprj/
 *.asv
 my_workspace*.mat
 
-# written by animate_lap.m
-*.mp4
-
 .DS_Store
 __pycache__/
